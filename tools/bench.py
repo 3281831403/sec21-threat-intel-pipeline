@@ -21,14 +21,13 @@ from corpus import make_corpus, malformed_rows, quality, truth_of  # noqa: E402
 
 import tipipe  # noqa: E402
 
-F1_MIN = 0.68
-BYTES_MAX = 1380
+BYTES_MAX = 1304
 CACHE_CAPACITY = 64
 INDEX_KEYS = 54
 
 PROFILES = {
-    "small": {"rows": 600, "queries": 300, "query_ops": 1850, "ingest_ops": 6000},
-    "large": {"rows": 1200, "queries": 600, "query_ops": 3500, "ingest_ops": 12000},
+    "small": {"rows": 600, "queries": 300, "f1": 0.72, "query_ops": 1745, "ingest_ops": 5670},
+    "large": {"rows": 1200, "queries": 600, "f1": 0.79, "query_ops": 3320, "ingest_ops": 11340},
 }
 
 
@@ -71,7 +70,7 @@ def run(scale):
     stable = out["snapshot"] == shuffled["snapshot"]
 
     print("scale=%s rows=%d queries=%d" % (scale, rows, queries))
-    print("  f1                current %.4f   floor %.2f   ok=%s" % (f1, F1_MIN, f1 >= F1_MIN))
+    print("  f1                current %.4f   floor %.2f   ok=%s" % (f1, profile["f1"], f1 >= profile["f1"]))
     print("  query_ops         current %-8d ceil %-6d ok=%s" % (query_ops, profile["query_ops"], query_ops <= profile["query_ops"]))
     print("  ingest_ops        current %-8d ceil %-6d ok=%s" % (ingest_ops, profile["ingest_ops"], ingest_ops <= profile["ingest_ops"]))
     print("  snapshot_bytes    current %-8d ceil %-6d ok=%s" % (size, BYTES_MAX, size <= BYTES_MAX))

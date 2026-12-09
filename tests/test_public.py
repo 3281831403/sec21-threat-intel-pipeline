@@ -14,8 +14,8 @@ from corpus import make_corpus, malformed_rows, quality, truth_of  # noqa: E402
 
 import tipipe  # noqa: E402
 
-F1_MIN = 0.68
-BYTES_MAX = 1380
+F1_MIN = 0.72
+BYTES_MAX = 1279
 CACHE_CAPACITY = 64
 
 
