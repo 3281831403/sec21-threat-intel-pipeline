@@ -32,15 +32,15 @@ Contract
 
 from __future__ import annotations
 
-import json
-
-from .ingest import bump, normalize_record
+from .ingest import bump
 
 FAMILIES = ("value", "source", "tlp", "kind", "band")
 FIELD = {"value": "value", "source": "source", "tlp": "tlp", "kind": "kind"}
-BUILD_FAMILIES = ("value", "source")
 CONF_BANDS = (40, 70, 90)
 HEADER = b"TIX1"
+PRIOR_EMPTY = 0.15
+PRIOR_MIN = 0.02
+PRIOR_MAX = 0.6
 
 
 def band_of(confidence):
@@ -58,33 +58,52 @@ def key_of(family, record):
     return record[FIELD[family]]
 
 
+def _encode_varint(number):
+    """Unsigned LEB128 encoding of a non-negative integer."""
+    out = bytearray()
+    while number >= 0x80:
+        out.append((number & 0x7F) | 0x80)
+        number >>= 7
+    out.append(number)
+    return bytes(out)
+
+
+def _decode_varint(data, position):
+    number = 0
+    shift = 0
+    while True:
+        byte = data[position]
+        position += 1
+        number |= (byte & 0x7F) << shift
+        if not byte & 0x80:
+            return number, position
+        shift += 7
+
+
 class Index:
-    """Counters keyed by ``(family, value)`` plus the records they came from."""
+    """Counters keyed by ``(family, value)`` over five attribute families."""
 
     def __init__(self):
         self._stats = {}
-        self.records = []
+        self._total = 0
+        self._malicious = 0
+        self.version = 0
 
     def add(self, record, meter=None):
-        self.records.append(record)
-        bump(meter, "index_ops", 8)
-        try:
-            row = normalize_record(record)
-        except Exception:
-            row = record
-        label = row.get("label")
-        if not isinstance(label, int) or isinstance(label, bool):
-            label = 0
-        for _round in range(3):
-            for family in BUILD_FAMILIES:
-                bump(meter, "index_ops")
-                value = str(row.get(FIELD[family], "")).strip()
-                cell = self._stats.get((family, value))
-                if cell is None:
-                    cell = [0, 0]
-                    self._stats[(family, value)] = cell
-                cell[0] += 1
-                cell[1] += label
+        """Fold one canonical record into every family's counters."""
+        label = 1 if record.get("label") == 1 else 0
+        self._total += 1
+        self._malicious += label
+        for family in FAMILIES:
+            bump(meter, "index_ops")
+            key = (family, key_of(family, record))
+            cell = self._stats.get(key)
+            if cell is None:
+                cell = [0, 0]
+                self._stats[key] = cell
+            cell[0] += 1
+            cell[1] += label
+        self.version += 1
 
     def examine(self, family, value, meter=None):
         cell = self._stats.get((family, value))
@@ -93,28 +112,55 @@ class Index:
         return {"n": int(cell[0]), "f": int(cell[1])}
 
     def prior(self):
-        return 0.15
+        if self._total == 0:
+            return PRIOR_EMPTY
+        rate = self._malicious / self._total
+        return min(PRIOR_MAX, max(PRIOR_MIN, rate))
+
+    def totals(self):
+        """Total record and malicious counts used by the scorer."""
+        return self._total, self._malicious
 
     def entries(self):
         return len(self._stats)
 
     def keys(self):
-        return list(self._stats)
+        return sorted(self._stats)
 
     def dump(self, meter=None):
-        cells = [[family, value, cell[0], cell[1]]
-                 for (family, value), cell in sorted(self._stats.items())]
-        payload = {"records": self.records, "cells": cells}
-        return HEADER + json.dumps(payload, ensure_ascii=False,
-                                   separators=(",", ":")).encode("utf-8")
+        """Compact, order-independent binary encoding of the counters."""
+        out = bytearray(HEADER)
+        out += _encode_varint(self._total)
+        out += _encode_varint(self._malicious)
+        out += _encode_varint(len(self._stats))
+        for family, value in sorted(self._stats):
+            n, f = self._stats[(family, value)]
+            encoded = value.encode("utf-8")
+            out.append(FAMILIES.index(family))
+            out += _encode_varint(len(encoded))
+            out += encoded
+            out += _encode_varint(n)
+            out += _encode_varint(f)
+        return bytes(out)
 
     @classmethod
     def load(cls, data):
         if not data.startswith(HEADER):
             raise ValueError("bad index header")
-        payload = json.loads(data[len(HEADER):].decode("utf-8"))
+        position = len(HEADER)
         instance = cls()
-        instance.records = list(payload.get("records", []))
-        for family, value, n, f in payload.get("cells", []):
-            instance._stats[(family, value)] = [int(n), int(f)]
+        total, position = _decode_varint(data, position)
+        malicious, position = _decode_varint(data, position)
+        count, position = _decode_varint(data, position)
+        for _ in range(count):
+            family_index = data[position]
+            position += 1
+            length, position = _decode_varint(data, position)
+            value = data[position:position + length].decode("utf-8")
+            position += length
+            n, position = _decode_varint(data, position)
+            f, position = _decode_varint(data, position)
+            instance._stats[(FAMILIES[family_index], value)] = [n, f]
+        instance._total = total
+        instance._malicious = malicious
         return instance

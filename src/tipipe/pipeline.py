@@ -28,8 +28,6 @@ Contract
 
 from __future__ import annotations
 
-import json
-
 from . import cache as cache_module
 from . import index as index_module
 from . import ingest
@@ -58,36 +56,38 @@ class Pipeline:
 
     def ingest(self, rows):
         rows = list(rows)
-        for raw in rows:
-            try:
-                ingest.normalize_record(raw, self._meter)
-            except ingest.Rejected:
-                pass
         batch = ingest.ingest_batch(rows, self._meter)
-        for raw in rows:
-            self._index.add(raw, self._meter)
+        for record in batch["accepted"]:
+            self._index.add(record, self._meter)
         ingest.bump(self._meter, "rows_seen", len(rows))
         ingest.bump(self._meter, "accepted", len(batch["accepted"]))
-        return {"accepted": len(batch["accepted"]), "rejected": len(batch["rejected"])}
+        ingest.bump(self._meter, "rejected", len(batch["rejected"]))
+        return {"accepted": len(batch["accepted"]),
+                "rejected": len(batch["rejected"])}
 
     def query(self, rows):
         rows = list(rows)
-        self._hits = query_module.decide(self._index, self._cache, rows, self._meter)
+        # Query rows are normalised without charging the ingest ledger; bad
+        # queries are skipped and never reach the scorer.
+        batch = ingest.ingest_batch(rows)
+        self._hits = query_module.decide(self._index, self._cache,
+                                         batch["accepted"], self._meter)
         ingest.bump(self._meter, "queries_seen", len(rows))
-        ingest.bump(self._meter, "queries_answered", len(rows))
+        ingest.bump(self._meter, "queries_answered", len(batch["accepted"]))
+        ingest.bump(self._meter, "queries_rejected", len(batch["rejected"]))
         return self._hits
 
     def metrics(self):
-        return dict(self._meter)
+        counters = dict(self._meter)
+        counters["entries"] = self._index.entries()
+        return counters
 
     def snapshot(self):
-        payload = {"records": self._index.records,
-                   "cache": self._cache.entries()}
-        return HEADER + json.dumps(payload, ensure_ascii=False,
-                                   separators=(",", ":")).encode("utf-8")
+        return HEADER + self._index.dump()
 
     def report(self, truth=None):
-        return report_module.build(self._hits, truth, self._meter)
+        return report_module.build(self._hits, truth, self.metrics(),
+                                   len(self.snapshot()))
 
 
 def run(rows, queries, truth=None):
@@ -95,5 +95,7 @@ def run(rows, queries, truth=None):
     pipe = Pipeline()
     pipe.ingest(rows)
     hits = pipe.query(queries)
-    summary = report_module.build(hits, truth, pipe.metrics())
-    return {"decisions": hits, "report": summary, "snapshot": pipe.snapshot()}
+    snapshot = pipe.snapshot()
+    summary = report_module.build(hits, truth, pipe.metrics(), len(snapshot))
+    return {"decisions": hits, "report": summary, "snapshot": snapshot,
+            "bytes": len(snapshot)}

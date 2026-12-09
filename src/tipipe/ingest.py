@@ -31,6 +31,7 @@ TLPS = frozenset({"CLEAR", "GREEN", "AMBER", "RED"})
 KINDS = frozenset({"domain", "ipv4", "url", "hash"})
 MAX_CONFIDENCE = 100
 MAX_SEEN = 4_102_444_800
+MAX_STR = 64
 
 
 class Rejected(ValueError):
@@ -43,36 +44,92 @@ def bump(meter, key, n=1):
         meter[key] = meter.get(key, 0) + n
 
 
+def _is_int(value):
+    # bool is a subclass of int; verdicts/seens must be plain integers.
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def normalize_record(raw, meter=None):
-    """Check the shape of one raw row and copy its fields through."""
+    """Check the shape of one raw row and canonicalise every field."""
     if not isinstance(raw, dict):
-        bump(meter, "ingest_ops", len(SCHEMA) * 3)
         raise Rejected("not-a-mapping")
-    out = {}
+    present = {}
     for name in SCHEMA:
         bump(meter, "ingest_ops")
         if name not in raw:
             raise Rejected("missing:" + name)
-        bump(meter, "ingest_ops")
-        value = raw[name]
-        if isinstance(value, str):
-            value = value.strip()
-        elif not isinstance(value, int):
-            raise Rejected("bad:" + name)
-        bump(meter, "ingest_ops")
-        if isinstance(value, str) and len(value) > 64:
-            raise Rejected("bad:" + name)
-        out[name] = value
-    return out
+        present[name] = raw[name]
+
+    iid = present["iid"]
+    if not isinstance(iid, str) or not iid.strip() or len(iid.strip()) > MAX_STR:
+        raise Rejected("bad:iid")
+    iid = iid.strip()
+
+    seen = present["seen"]
+    if not _is_int(seen) or seen <= 0 or seen > MAX_SEEN:
+        raise Rejected("bad:seen")
+
+    value = present["value"]
+    if not isinstance(value, str) or not value.strip() or len(value.strip()) > MAX_STR:
+        raise Rejected("bad:value")
+    value = value.strip().lower()
+
+    source = present["source"]
+    if not isinstance(source, str) or not source.strip() or len(source.strip()) > MAX_STR:
+        raise Rejected("bad:source")
+    source = source.strip().lower()
+    if source not in FEEDS:
+        raise Rejected("bad:source")
+
+    tlp = present["tlp"]
+    if not isinstance(tlp, str) or not tlp.strip():
+        raise Rejected("bad:tlp")
+    tlp = tlp.strip().upper()
+    if tlp not in TLPS:
+        raise Rejected("bad:tlp")
+
+    kind = present["kind"]
+    if not isinstance(kind, str) or not kind.strip() or len(kind.strip()) > MAX_STR:
+        raise Rejected("bad:kind")
+    kind = kind.strip().lower()
+    if kind not in KINDS:
+        raise Rejected("bad:kind")
+
+    confidence = present["confidence"]
+    if not _is_int(confidence) or confidence < 0 or confidence > MAX_CONFIDENCE:
+        raise Rejected("bad:confidence")
+
+    label = present["label"]
+    if not _is_int(label) or label not in (0, 1):
+        raise Rejected("bad:label")
+
+    return {
+        "iid": iid,
+        "seen": seen,
+        "value": value,
+        "source": source,
+        "tlp": tlp,
+        "kind": kind,
+        "confidence": confidence,
+        "label": label,
+    }
 
 
 def ingest_batch(rows, meter=None):
-    """Normalise a batch of raw rows, keeping the ones that parse."""
+    """Normalise a batch of raw rows, refusing malformed and duplicate rows."""
     accepted = []
     rejected = []
+    seen_iids = set()
     for position, raw in enumerate(rows):
+        bump(meter, "ingest_ops")
         try:
-            accepted.append(normalize_record(raw, meter))
+            record = normalize_record(raw, meter)
         except Rejected as exc:
             rejected.append({"index": position, "reason": str(exc)})
+            continue
+        if record["iid"] in seen_iids:
+            rejected.append({"index": position, "reason": "duplicate:iid"})
+            continue
+        seen_iids.add(record["iid"])
+        accepted.append(record)
     return {"accepted": accepted, "rejected": rejected}
